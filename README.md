@@ -6,7 +6,7 @@ A two-person chat that deliberately keeps nothing.
 
 Bisik is a web app (installable as a PWA) for talking 1-on-1 under encryption. No accounts, no contact lists, no database. Two people enter the same code and talk. End the session and the messages end with it — no history left anywhere.
 
-**Try it live: https://bisik.ednasalam.com** (version 0.8.0)
+**Try it live: https://bisik.ednasalam.com** (version 0.8.1)
 
 ![The Bisik join screen — one code field, one button, nothing else](docs/screenshot.png)
 
@@ -36,6 +36,7 @@ There's a 6-character room fingerprint at the top of the chat screen. Compare it
 
 - **Forward secrecy** — every connection negotiates a fresh ephemeral ECDH session key (the exchange itself is authenticated by the code), so recorded traffic stays sealed even if the code leaks later. The chat header shows a session fingerprint (SHA-256 of the two ECDH public keys, first 8 hex chars) next to the room fingerprint — both sides must match.
 - **Message authentication** — every message envelope's kind, mime type, and receipt id are bound to the ciphertext with AES-GCM additional data, so a relay that flips any of them makes decryption fail instead of delivering a relabelled message.
+- **Authenticated receipts** — delivery acks carry an HMAC tag over the message id, made with a second key derived from the same ECDH secret, so the relay cannot fake a ✓✓. And the key exchange is single-offer per connection: the first key offer wins, later offers are dropped, so the two sides can't land on different session keys.
 - **Stronger codes** — the built-in random code is now 6 words (from 200+ words) + 6 digits, and custom codes must be at least 12 characters (a warning shows at 12–15). PBKDF2 now runs 1,000,000 iterations.
 - **Text + images** up to 5 MB, all encrypted in the browser before being sent. Images are re-encoded in the browser first, stripping EXIF metadata (GPS, device info).
 - **Automatic reconnect** when the connection drops mid-chat (can be switched off), plus a manual "Reconnect" button that rejoins the same room without reloading the page — the on-screen history survives.

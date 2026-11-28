@@ -48,13 +48,44 @@ export async function exportPub(pair) {
   return new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
 }
 export async function deriveShared(pair, peerPubRaw, room) {
-  const peerPub = await crypto.subtle.importKey('raw', peerPubRaw, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-  const secret = await crypto.subtle.deriveBits({ name: 'ECDH', public: peerPub }, pair.privateKey, 256);
+  const secret = await ecdhSecret(pair, peerPubRaw);
   const hkdf = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveBits']);
   const roomBytes = new Uint8Array(room.match(/.{2}/g).map((h) => parseInt(h, 16)));
   const bits = await crypto.subtle.deriveBits(
     { name: 'HKDF', hash: 'SHA-256', salt: roomBytes, info: enc.encode('bisik-session-v1') }, hkdf, 256);
   return crypto.subtle.importKey('raw', bits, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+
+// The raw ECDH shared secret, shared by the session key (above) and the
+// ack key (below) so each is derived from the same secret under a different
+// HKDF info string — never the same key bits for two purposes.
+async function ecdhSecret(pair, peerPubRaw) {
+  const peerPub = await crypto.subtle.importKey('raw', peerPubRaw, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  return crypto.subtle.deriveBits({ name: 'ECDH', public: peerPub }, pair.privateKey, 256);
+}
+
+// Ack key (v0.8.1): a second key from the same ECDH secret, used only to
+// authenticate delivery receipts. The relay can read and even forge the ack
+// id, but it cannot forge the tag without this key — so a fake ✓✓ from the
+// server is dropped by the sender instead of marking a message delivered.
+export async function deriveAckKey(pair, peerPubRaw, room) {
+  const secret = await ecdhSecret(pair, peerPubRaw);
+  const hkdf = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveBits']);
+  const roomBytes = new Uint8Array(room.match(/.{2}/g).map((h) => parseInt(h, 16)));
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'HKDF', hash: 'SHA-256', salt: roomBytes, info: enc.encode('bisik-ack-v1') }, hkdf, 256);
+  return crypto.subtle.importKey('raw', bits, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+
+// HMAC-SHA-256 tag over a string, truncated to 16 hex chars (64 bits —
+// plenty for a receipt tag, and short enough to ride along in the ack).
+export async function hmacWith(key, data) {
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(data)));
+  return [...sig.slice(0, 8)].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+export async function verifyHmac(key, data, tag) {
+  if (typeof tag !== 'string' || tag.length !== 16) return false;
+  return (await hmacWith(key, data)) === tag;
 }
 
 // Session fingerprint: SHA-256 over the two ECDH public keys, sorted so both

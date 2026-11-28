@@ -3,7 +3,7 @@
 // The server only receives the room id (to pair two people up) and relays
 // ciphertext. Chat history lives only in this page's variables:
 // refresh / close the tab = gone. No localStorage/sessionStorage anywhere.
-import { deriveSession, encryptWith, decryptWith, makeKeyPair, exportPub, deriveShared, makeSeenCache, sessionFingerprint } from './crypto.js';
+import { deriveSession, encryptWith, decryptWith, makeKeyPair, exportPub, deriveShared, deriveAckKey, hmacWith, verifyHmac, makeSeenCache, sessionFingerprint } from './crypto.js';
 
 const $ = (s) => document.querySelector(s);
 const t = (k, v) => window.BisikI18n.t(k, v); // UI language: device language by default (see i18n.js)
@@ -50,7 +50,7 @@ let ws, codeKey, roomHash, peerOnline = false;
 // Forward secrecy: messages are encrypted with an ephemeral session key,
 // re-negotiated on every connection (see offerKey/handleKey below). The code
 // key only authenticates that exchange. No session key = nothing can be sent.
-let sessionKey = null, myPair = null, sessionFp = null;
+let sessionKey = null, ackKey = null, myPair = null, sessionFp = null, offeredKey = false;
 const seen = makeSeenCache(); // ids of messages already shown (anti-replay)
 
 // The fingerprint line shows the room fingerprint (from the code) and, once
@@ -76,22 +76,31 @@ const decrypt = (envelope) => decryptWith(sessionKey, envelope);
 
 // Offer our ephemeral public key to the peer, encrypted under the code key:
 // only a code-holder can take part in the exchange. A fresh pair is made for
-// every (re)connection, so every session gets its own key.
+// every (re)connection, so every session gets its own key. One offer per
+// connection (v0.8.1): offering again after the session key is set would
+// re-derive a different key on each side and strand in-flight messages, so
+// the flag below makes offerKey() a no-op once it has fired.
 async function offerKey() {
-  if (!ws || ws.readyState !== 1 || !codeKey) return;
+  if (offeredKey || !ws || ws.readyState !== 1 || !codeKey) return;
   myPair = await makeKeyPair();
   const pub = await exportPub(myPair);
   if (ws.readyState === 1) {
+    offeredKey = true;
     ws.send(JSON.stringify({ type: 'key', data: await encryptWith(codeKey, 'key', pub) }));
   }
 }
 async function handleKey(envelope) {
+  // First offer wins: a second key frame after the session key exists is
+  // dropped, not re-derived — otherwise the two sides can land on different
+  // keys and messages encrypted under the first key stop opening.
+  if (sessionKey) return;
   try {
     const d = await decryptWith(codeKey, envelope);
     if (!myPair) await offerKey();
     if (myPair) {
       const peerPub = new Uint8Array(d.data);
       sessionKey = await deriveShared(myPair, peerPub, roomHash);
+      ackKey = await deriveAckKey(myPair, peerPub, roomHash);
       sessionFp = await sessionFingerprint(await exportPub(myPair), peerPub);
       updateFingerprint();
       peerStatus();
@@ -220,7 +229,7 @@ async function onMessage(ev) {
     await handleKey(m.data);
   } else if (m.type === 'joined') {
     reconnectAttempts = 0;
-    sessionKey = null; myPair = null; sessionFp = null; // every connection negotiates fresh keys
+    sessionKey = null; ackKey = null; myPair = null; sessionFp = null; offeredKey = false; // every connection negotiates fresh keys
     $('#reconnect').hidden = true;
     if (bc) bc.postMessage({ room: roomHash, from: seat }); // ask: is the other seat my own tab?
     if ($('#chat-screen').hidden) {
@@ -241,7 +250,7 @@ async function onMessage(ev) {
     ws.close();
   } else if (m.type === 'peer') {
     peerOnline = m.online;
-    if (!m.online) { ownTabPeer = false; sessionKey = null; myPair = null; sessionFp = null; updateFingerprint(); } // whoever held the other seat is gone — and so is that session's key
+    if (!m.online) { ownTabPeer = false; sessionKey = null; ackKey = null; myPair = null; sessionFp = null; offeredKey = false; updateFingerprint(); } // whoever held the other seat is gone — and so is that session's key
     peerStatus();
     if (m.online) offerKey();
     systemNote(m.online ? t('noteFriendJoined') : t('noteFriendLeft'));
@@ -252,7 +261,10 @@ async function onMessage(ev) {
     if (m.id) resolveSent(m.id, false);
     else for (const id of [...pending.keys()]) resolveSent(id, false);
   } else if (m.type === 'ack') {
-    resolveSent(m.id, true); // your friend's app showed the message
+    // A receipt is only believed if it carries a valid HMAC over the id,
+    // made with the session's ack key. The relay sees the id and could send
+    // its own ack — without the tag it is dropped silently, never ✓✓.
+    if (ackKey && m.id && m.mac && await verifyHmac(ackKey, m.id, m.mac)) resolveSent(m.id, true);
   } else if (m.type === 'msg') {
     if (!sessionKey) return; // arrived before the key exchange finished — can't be opened anyway
     try {
@@ -265,8 +277,12 @@ async function onMessage(ev) {
         img.alt = t('imgAltFriend');
         el.append(img);
       });
-      // Shown on screen: acknowledge it so the sender gets their ✓✓.
-      if (m2.id && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ack', id: m2.id }));
+      // Shown on screen: acknowledge it so the sender gets their ✓✓. The
+      // ack carries an HMAC over the id (see above) so only the peer — the
+      // only other holder of the ack key — can produce a believable receipt.
+      if (m2.id && ws.readyState === 1 && ackKey) {
+        ws.send(JSON.stringify({ type: 'ack', id: m2.id, mac: await hmacWith(ackKey, m2.id) }));
+      }
     } catch {
       systemNote(t('noteUnopenable'));
     }

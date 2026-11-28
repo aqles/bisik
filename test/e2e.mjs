@@ -7,11 +7,14 @@
 // the cap is trimmed, (8) forward secrecy: the code key alone can't open
 // recorded traffic, and a new session's key can't open the previous session,
 // (9) delivery receipts name their message, (10) the anti-replay cache,
-// (11) AAD: flipping kind/mime/id in an envelope makes decrypt fail.
+// (11) AAD: flipping kind/mime/id in an envelope makes decrypt fail,
+// (12) ack HMAC: receipts are tagged under a session ack key, so a forged
+// or missing tag is dropped, (13) first offer wins: a second key offer
+// after the session key exists must not re-derive it.
 import { spawn } from 'node:child_process';
 import { createHash, randomFillSync } from 'node:crypto';
 import WebSocket from 'ws';
-import { deriveSession, encryptWith, decryptWith, makeKeyPair, exportPub, deriveShared, makeSeenCache } from '../public/crypto.js';
+import { deriveSession, encryptWith, decryptWith, makeKeyPair, exportPub, deriveShared, deriveAckKey, hmacWith, verifyHmac, makeSeenCache } from '../public/crypto.js';
 
 const PORT = 3210;
 const enc = new TextEncoder();
@@ -55,6 +58,8 @@ async function pairSession(a, b, code) {
     keyFrameAtB: bGot,
     skeyA: await deriveShared(pairA, pubForA, room),
     skeyB: await deriveShared(pairB, pubForB, room),
+    ackKeyA: await deriveAckKey(pairA, pubForA, room),
+    ackKeyB: await deriveAckKey(pairB, pubForB, room),
   };
 }
 
@@ -196,10 +201,24 @@ try {
   const r2Got = r2.inbox.find((m) => m.type === 'msg');
   check('receipt: message reaches the peer with its id inside the payload',
     !!r2Got && (await decryptWith(rsess.skeyB, r2Got.data)).id === 'msg-1');
-  r2.send(JSON.stringify({ type: 'ack', id: 'msg-1' }));
+  r2.send(JSON.stringify({ type: 'ack', id: 'msg-1', mac: await hmacWith(rsess.ackKeyB, 'msg-1') }));
   await wait(200);
   check('receipt: the peer\'s ack is relayed back to the sender',
     r1.inbox.some((m) => m.type === 'ack' && m.id === 'msg-1'));
+  check('receipt: the relayed ack still carries its HMAC tag',
+    r1.inbox.some((m) => m.type === 'ack' && m.id === 'msg-1' && typeof m.mac === 'string' && m.mac.length === 16));
+
+  // (12) ack HMAC: only a tag made with the session ack key verifies. The
+  // relay sees the id and could send its own ack — without the key it
+  // cannot make a tag the sender will believe.
+  check('ack HMAC: both sides derive the same ack key',
+    await verifyHmac(rsess.ackKeyA, 'msg-1', await hmacWith(rsess.ackKeyB, 'msg-1')));
+  check('ack HMAC: a forged tag does not verify',
+    !(await verifyHmac(rsess.ackKeyA, 'msg-1', 'deadbeefdeadbeef')));
+  check('ack HMAC: a missing tag does not verify',
+    !(await verifyHmac(rsess.ackKeyA, 'msg-1', undefined)));
+  check('ack HMAC: a tag for a different id does not verify',
+    !(await verifyHmac(rsess.ackKeyA, 'msg-2', await hmacWith(rsess.ackKeyB, 'msg-1'))));
   r1.close(); r2.close();
   const solo2 = await client(); await join(solo2, 'receipt-solo-room');
   solo2.inbox.length = 0;
@@ -232,6 +251,33 @@ try {
   const seenDefault = makeSeenCache();
   check('anti-replay: the default cache still refuses repeats',
     seenDefault.add('x') === true && seenDefault.add('x') === false);
+
+  // (13) first offer wins: a second key offer after the session key exists
+  // must not re-derive it — otherwise the two sides land on different keys
+  // and in-flight messages stop opening. The receiver side below mirrors
+  // app.js handleKey(): once sessionKey is set, later key frames are dropped.
+  const k1 = await client(), k2 = await client();
+  await join(k1, 'first-wins-room'); await join(k2, 'first-wins-room');
+  const { key: kCodeKey, room: kRoom } = await deriveSession('first-wins-room');
+  const kPair1 = await makeKeyPair(), kPair2 = await makeKeyPair();
+  let k2Session = null;
+  async function k2OnKey(envelope) {
+    if (k2Session) return; // first offer wins — later offers dropped
+    const d = await decryptWith(kCodeKey, envelope);
+    k2Session = await deriveShared(kPair2, new Uint8Array(d.data), kRoom);
+  }
+  k1.send(JSON.stringify({ type: 'key', data: await encryptWith(kCodeKey, 'key', await exportPub(kPair1)) }));
+  await wait(250);
+  await k2OnKey(k2.inbox.filter((m) => m.type === 'key').at(-1).data);
+  const kPair3 = await makeKeyPair(); // a second, different offer arrives
+  k1.send(JSON.stringify({ type: 'key', data: await encryptWith(kCodeKey, 'key', await exportPub(kPair3)) }));
+  await wait(250);
+  await k2OnKey(k2.inbox.filter((m) => m.type === 'key').at(-1).data);
+  const k1Session = await deriveShared(kPair1, await exportPub(kPair2), kRoom);
+  const kMsg = await encryptWith(k1Session, 'text', enc.encode('still the same key'));
+  check('first offer wins: a second key offer does not change the session key',
+    !!k2Session && dec.decode((await decryptWith(k2Session, kMsg)).data) === 'still the same key');
+  k1.close(); k2.close();
 
   a.close(); b.close(); c.close();
 } finally {

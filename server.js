@@ -174,11 +174,13 @@ wss.on('connection', (ws, req) => {
     }
 
     // Delivery receipt: a bare id echoed by the receiver, relayed to the
-    // sender. Carries no content; the sender marks that message delivered.
+    // sender. The mac is an HMAC over the id under the session's ack key
+    // (v0.8.1) — the server only relays it, never verifies it: it doesn't
+    // have the key, and a forged receipt is dropped by the sender instead.
     if (m.type === 'ack' && room && typeof m.id === 'string') {
       const set = rooms.get(room);
       const peer = set && [...set].find((p) => p !== ws);
-      if (peer) peer.send(JSON.stringify({ type: 'ack', id: m.id }));
+      if (peer) peer.send(JSON.stringify({ type: 'ack', id: m.id, mac: typeof m.mac === 'string' ? m.mac : undefined }));
       return;
     }
 
