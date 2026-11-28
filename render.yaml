@@ -8,4 +8,7 @@ services:
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /
-    autoDeploy: true
+    # Deploys need manual approval in Render now: auto-deploying every push
+    # meant a compromised GitHub account could ship malicious JS to all
+    # users with no human in the loop. Approve each deploy in the dashboard.
+    autoDeploy: false

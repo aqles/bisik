@@ -6,7 +6,8 @@
 // image arrives intact, (6) a foreign Origin is rejected, (7) flooding above
 // the cap is trimmed, (8) forward secrecy: the code key alone can't open
 // recorded traffic, and a new session's key can't open the previous session,
-// (9) delivery receipts name their message, (10) the anti-replay cache.
+// (9) delivery receipts name their message, (10) the anti-replay cache,
+// (11) AAD: flipping kind/mime/id in an envelope makes decrypt fail.
 import { spawn } from 'node:child_process';
 import { createHash, randomFillSync } from 'node:crypto';
 import WebSocket from 'ws';
@@ -100,6 +101,19 @@ try {
   const nextSessionMsg = await encryptWith(skeyA2, 'text', enc.encode(secret));
   check('forward secrecy: the previous session key cannot open the next session',
     await fails(() => decryptWith(skeyB, nextSessionMsg)));
+
+  // (11) AAD: flipping kind, mime, or id in an envelope must make decrypt
+  // fail — the metadata is bound to the ciphertext, not just carried along.
+  const aadEnv = await encryptWith(skeyA, 'text', enc.encode('aad-test'), 'text/plain', 'aad-1');
+  const aadObj = JSON.parse(aadEnv);
+  check('AAD: flipping kind makes decrypt fail',
+    await fails(() => decryptWith(skeyB, JSON.stringify({ ...aadObj, kind: 'image' }))));
+  check('AAD: flipping mime makes decrypt fail',
+    await fails(() => decryptWith(skeyB, JSON.stringify({ ...aadObj, mime: 'image/png' }))));
+  check('AAD: flipping id makes decrypt fail',
+    await fails(() => decryptWith(skeyB, JSON.stringify({ ...aadObj, id: 'aad-2' }))));
+  check('AAD: the untouched envelope still decrypts',
+    dec.decode((await decryptWith(skeyB, aadEnv)).data) === 'aad-test');
 
   // (5) 1 MB image — the path that used to crash in the browser (base64 spread)
   const img = randomFillSync(new Uint8Array(1024 * 1024));
@@ -215,6 +229,9 @@ try {
     seen.add('a') === true && seen.add('a') === false);
   seen.add('b'); seen.add('c'); seen.add('d');
   check('anti-replay: the oldest id is evicted once the cache is full', seen.add('a') === true);
+  const seenDefault = makeSeenCache();
+  check('anti-replay: the default cache still refuses repeats',
+    seenDefault.add('x') === true && seenDefault.add('x') === false);
 
   a.close(); b.close(); c.close();
 } finally {

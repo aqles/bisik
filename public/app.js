@@ -3,7 +3,7 @@
 // The server only receives the room id (to pair two people up) and relays
 // ciphertext. Chat history lives only in this page's variables:
 // refresh / close the tab = gone. No localStorage/sessionStorage anywhere.
-import { deriveSession, encryptWith, decryptWith, makeKeyPair, exportPub, deriveShared, makeSeenCache } from './crypto.js';
+import { deriveSession, encryptWith, decryptWith, makeKeyPair, exportPub, deriveShared, makeSeenCache, sessionFingerprint } from './crypto.js';
 
 const $ = (s) => document.querySelector(s);
 const t = (k, v) => window.BisikI18n.t(k, v); // UI language: device language by default (see i18n.js)
@@ -14,14 +14,54 @@ const WORDS = ['amber','anchor','apple','arrow','atlas','autumn','bamboo','banan
   'birch','breeze','bridge','brook','candle','canyon','cedar','cherry','cinder','cliff',
   'cloud','clover','coast','comet','copper','coral','cosmos','cricket','delta','desert',
   'ember','falcon','fern','fjord','flint','forest','garnet','glacier','harbor','hazel',
-  'heron','ivory','jasmine','juniper','lagoon','lantern','laurel','linden','meadow','mercury'];
+  'heron','ivory','jasmine','juniper','lagoon','lantern','laurel','linden','meadow','mercury',
+  'acorn','almond','apricot','arctic','ash','aspen','avocado','azalea','badger','basil',
+  'basket','bay','bear','beaver','beetle','begonia','bison','blackberry','blaze','blossom',
+  'blueberry','bolt','bonfire','boulder','branch','brave','brick','bramble','brass','bright',
+  'bronze','brown','bubble','buckwheat','bud','buffalo','bulb','bunny','butter','button',
+  'cactus','cairn','camel','canvas','captain','carbon','cardinal','carnation','carrot','cascade',
+  'castle','celery','chalk','chamomile','chase','chestnut','chick','chili','chip','chocolate',
+  'cinnamon','circle','citrus','clay','clementine','cloak','clock','cocoa','coconut','coffee',
+  'coin','collar','colony','color','compass','cookie','corn','cotton','couch','cougar',
+  'coyote','cranberry','crater','cream','creek','crescent','crocus','crown','crystal','cub',
+  'cumin','cup','current','curry','curtain','curve','custard','daffodil','dahlia','daisy','dance',
+  'dandelion','dawn','denim','dew','diamond','diary','dill','dinner','diver','dock',
+  'dogwood','dollar','dolphin','domino','donut','dove','dragon','dream','drift','drum',
+  'duck','dune','dust','eagle','earth','echo','eclipse','edge','eel','egg',
+  'elm','emerald','engine','envelope','estate','evening','evergreen','fabric','factory','fairy',
+  'feather','fence','festival','fiddle','field','fig','finch','fire','firefly','fish',
+  'flag','flame','flamingo','flash','flask','fleet','flood','floor','flour','flower',
+  'flute','foam','fog','fork','fortune','fox','frost','fruit','fuchsia','fuel',
+  'galaxy','gallery','game','garden','garlic','gas','gate','gazebo','gem','gentle',
+  'geranium','ghost','giant','gift','ginger','glass','globe','glory','glove','glow',
+  'goat','gold','golf','goose','granite','grape','grass','gravel','green','grove',
+  'guitar','gum','gypsum','habit','hail','hair','half','hall','hamlet','hand',
+  'handle','happy','harp','harvest','hat','haven','hawk','head','heart','heat',
+  'heather','hedge','heath','helix','helmet','help','herb','hero','hidden','high',
+  'hiking','hill','hint','hippo','history','hobby','hockey','holiday','hollow','holly',
+  'honey','honor','hood','hope','horizon','horn','horse','host','hotel','hound',
+  'house','hub','huddle','humble','hunter','hurry','husky','hut','hybrid','ice',
+  'icon','idea','idle','igloo','image','impact','inch','index','indigo','ink',
+  'inlet','insect','inside','insight','iron','island','iris','jade','jaguar','january',
+  'jazz','jeans','jelly','jewel','jigsaw','jog','joke','journey','joy','jubilee',
+  'judge','juice','july','jumbo','jump','june','jungle','junior','jupiter','justice'];
 
 let ws, codeKey, roomHash, peerOnline = false;
 // Forward secrecy: messages are encrypted with an ephemeral session key,
 // re-negotiated on every connection (see offerKey/handleKey below). The code
 // key only authenticates that exchange. No session key = nothing can be sent.
-let sessionKey = null, myPair = null;
+let sessionKey = null, myPair = null, sessionFp = null;
 const seen = makeSeenCache(); // ids of messages already shown (anti-replay)
+
+// The fingerprint line shows the room fingerprint (from the code) and, once
+// the session key is negotiated, the session fingerprint (from the two ECDH
+// public keys). Both sides must show the same session fingerprint — if they
+// don't, the key exchange was tampered with.
+function updateFingerprint() {
+  const el = $('#fingerprint');
+  if (!el || !roomHash) return;
+  el.textContent = '#' + roomHash.slice(0, 6) + (sessionFp ? ' · session #' + sessionFp : '');
+}
 // A random seat id for this page load, kept only in memory and sent with
 // every join: when this tab reconnects, the server replaces our lingering
 // old socket instead of counting it as a second person.
@@ -50,7 +90,10 @@ async function handleKey(envelope) {
     const d = await decryptWith(codeKey, envelope);
     if (!myPair) await offerKey();
     if (myPair) {
-      sessionKey = await deriveShared(myPair, new Uint8Array(d.data), roomHash);
+      const peerPub = new Uint8Array(d.data);
+      sessionKey = await deriveShared(myPair, peerPub, roomHash);
+      sessionFp = await sessionFingerprint(await exportPub(myPair), peerPub);
+      updateFingerprint();
       peerStatus();
     }
   } catch { /* a key offer we can't open isn't from a code-holder — ignore */ }
@@ -177,13 +220,13 @@ async function onMessage(ev) {
     await handleKey(m.data);
   } else if (m.type === 'joined') {
     reconnectAttempts = 0;
-    sessionKey = null; myPair = null; // every connection negotiates fresh keys
+    sessionKey = null; myPair = null; sessionFp = null; // every connection negotiates fresh keys
     $('#reconnect').hidden = true;
     if (bc) bc.postMessage({ room: roomHash, from: seat }); // ask: is the other seat my own tab?
     if ($('#chat-screen').hidden) {
       $('#join-screen').hidden = true;
       $('#chat-screen').hidden = false;
-      $('#fingerprint').textContent = '#' + roomHash.slice(0, 6);
+      updateFingerprint();
       systemNote(t('noteSessionStarted'));
     } else {
       systemNote(t('noteReconnected'));
@@ -198,7 +241,7 @@ async function onMessage(ev) {
     ws.close();
   } else if (m.type === 'peer') {
     peerOnline = m.online;
-    if (!m.online) { ownTabPeer = false; sessionKey = null; myPair = null; } // whoever held the other seat is gone — and so is that session's key
+    if (!m.online) { ownTabPeer = false; sessionKey = null; myPair = null; sessionFp = null; updateFingerprint(); } // whoever held the other seat is gone — and so is that session's key
     peerStatus();
     if (m.online) offerKey();
     systemNote(m.online ? t('noteFriendJoined') : t('noteFriendLeft'));
@@ -236,13 +279,14 @@ function sendPayload(envelope, id) {
 
 $('#gen').addEventListener('click', () => {
   const pick = () => WORDS[crypto.getRandomValues(new Uint8Array(1))[0] % WORDS.length];
-  const num = String(crypto.getRandomValues(new Uint16Array(1))[0] % 10000).padStart(4, '0');
-  $('#code').value = `${pick()}-${pick()}-${pick()}-${pick()}-${num}`;
+  const num = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0');
+  $('#code').value = `${pick()}-${pick()}-${pick()}-${pick()}-${pick()}-${pick()}-${num}`;
   $('#join-error').textContent = '';
 });
 
-// shortcut: a random code of 4 words + 4 digits is easy to share but has
-// limited entropy. For serious use, recommend a long custom code (see README).
+// A random code of 6 words (from 200+ words) + 6 digits is easy to share
+// and far harder to guess than the old 4-word code. For serious use, a long
+// custom code is still fine (see README).
 $('#copy').addEventListener('click', async () => {
   const value = $('#code').value.trim();
   if (!value) { $('#join-error').textContent = t('errEnterCode'); return; }
@@ -255,19 +299,19 @@ $('#copy').addEventListener('click', async () => {
 });
 
 // A short custom code is the one weak spot a user can choose for themselves:
-// warn while they type (never block — a generated code is 30+ characters and
-// never triggers this).
+// block below 12 characters, warn at 12–15 (a generated code is 40+
+// characters and never triggers this).
 $('#code').addEventListener('input', () => {
   const n = $('#code').value.trim().length;
   $('#join-error').textContent =
-    (n >= 8 && n < 12) ? t('warnShortCode') : '';
+    (n >= 12 && n < 16) ? t('warnShortCode') : '';
 });
 
 $('#enter').addEventListener('click', async () => {
   // The code is used exactly as typed (capitals are different characters) —
   // forcing lowercase would silently weaken custom codes.
   const code = $('#code').value.trim();
-  if (code.length < 8) { $('#join-error').textContent = t('errShortCode'); return; }
+  if (code.length < 12) { $('#join-error').textContent = t('errShortCode'); return; }
   $('#join-error').textContent = t('notePreparing');
   ({ key: codeKey, room: roomHash } = await deriveSession(code));
   leaving = false;
@@ -295,8 +339,9 @@ $('#composer').addEventListener('submit', async (e) => {
 
 // Re-encode an image through a canvas before sending: camera photos carry
 // EXIF metadata (GPS location, device info) and your friend doesn't need it.
-// Drawing the pixels into a fresh canvas leaves all of that behind. Falls
-// back to the original bytes for formats the browser can't decode (rare).
+// Drawing the pixels into a fresh canvas leaves all of that behind. If the
+// browser can't decode the image, return null — never fall back to the raw
+// file, or the EXIF we just promised to strip would go out intact.
 async function stripImage(file) {
   try {
     const bmp = await createImageBitmap(file);
@@ -305,8 +350,8 @@ async function stripImage(file) {
     c.getContext('2d').drawImage(bmp, 0, 0);
     const blob = await new Promise((r) => c.toBlob(r, file.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.92));
     if (blob) return { buf: await blob.arrayBuffer(), mime: blob.type, blob };
-  } catch { /* undecodable format — fall through to the raw file */ }
-  return { buf: await file.arrayBuffer(), mime: file.type, blob: file };
+  } catch { /* undecodable format — refuse, don't send the raw file */ }
+  return null;
 }
 
 $('#attach').addEventListener('click', () => $('#file').click());
@@ -316,7 +361,9 @@ $('#file').addEventListener('change', async () => {
   if (!file) return;
   if (!ws || ws.readyState !== 1) { systemNote(t('noteNotConnectedImg')); return; }
   if (file.size > 5 * 1024 * 1024) { systemNote(t('noteTooBig')); return; }
-  const { buf, mime, blob } = await stripImage(file);
+  const stripped = await stripImage(file);
+  if (!stripped) { systemNote(t('noteImageUnreadable')); return; }
+  const { buf, mime, blob } = stripped;
   if (buf.byteLength > 6_800_000) { systemNote(t('noteTooBig')); return; }
   const id = crypto.randomUUID();
   const el = addBubble(true, (b) => {

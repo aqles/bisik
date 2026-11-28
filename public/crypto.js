@@ -1,8 +1,8 @@
 // Bisik crypto — shared by the browser app (app.js) and the tests
 // (test/e2e.mjs), so what gets tested is exactly what runs in the browser.
 //
-// One PBKDF2 run (600,000 iterations — the current OWASP recommendation for
-// PBKDF2-HMAC-SHA256) from the shared code produces 64 bytes: the first 32
+// One PBKDF2 run (1,000,000 iterations — above the current OWASP recommendation
+// for PBKDF2-HMAC-SHA256) from the shared code produces 64 bytes: the first 32
 // bytes are the code key, the next 32 are the room id. The code key never
 // encrypts messages directly (v0.5+): it authenticates the session key
 // exchange below, and that's all. The room id is deliberately expensive to
@@ -24,9 +24,9 @@ export const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
 export async function deriveSession(code) {
   const material = await crypto.subtle.importKey('raw', enc.encode(code), 'PBKDF2', false, ['deriveBits']);
-  const salt = await crypto.subtle.digest('SHA-256', enc.encode('bisik-salt-v1:' + code));
+  const salt = await crypto.subtle.digest('SHA-256', enc.encode('bisik-salt-v2:' + code));
   const bits = new Uint8Array(await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt, iterations: 600000, hash: 'SHA-256' }, material, 512));
+    { name: 'PBKDF2', salt, iterations: 1000000, hash: 'SHA-256' }, material, 512));
   const key = await crypto.subtle.importKey('raw', bits.slice(0, 32), 'AES-GCM', false, ['encrypt', 'decrypt']);
   const room = [...bits.slice(32)].map((b) => b.toString(16).padStart(2, '0')).join('');
   return { key, room };
@@ -57,10 +57,28 @@ export async function deriveShared(pair, peerPubRaw, room) {
   return crypto.subtle.importKey('raw', bits, 'AES-GCM', false, ['encrypt', 'decrypt']);
 }
 
+// Session fingerprint: SHA-256 over the two ECDH public keys, sorted so both
+// sides compute the same value regardless of who offered first. Only the
+// first 8 hex chars are shown — enough to spot a different session key, and
+// it authenticates the exchange itself, not just the code-derived room id.
+export async function sessionFingerprint(pubA, pubB) {
+  const a = new Uint8Array(pubA), b = new Uint8Array(pubB);
+  let cmp = 0;
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] !== b[i]) { cmp = a[i] - b[i]; break; }
+  }
+  if (cmp === 0) cmp = a.length - b.length;
+  const first = cmp <= 0 ? a : b, second = cmp <= 0 ? b : a;
+  const combined = new Uint8Array(first.length + second.length);
+  combined.set(first, 0); combined.set(second, first.length);
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', combined));
+  return [...hash.slice(0, 4)].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
 // Anti-replay: the receiver remembers message ids it has already shown
 // (bounded, oldest evicted first) and drops repeats. add() returns true the
 // first time an id is seen, false for any repeat.
-export function makeSeenCache(limit = 500) {
+export function makeSeenCache(limit = 5000) {
   const seen = new Set();
   return {
     add(id) {
@@ -72,16 +90,26 @@ export function makeSeenCache(limit = 500) {
   };
 }
 
+// AES-GCM additional data binds the envelope metadata (kind, mime, id) to
+// the ciphertext: a relay that flips any of those fields makes decrypt fail
+// instead of silently delivering a relabelled message. `id` is a random
+// per-message receipt id (not content): the receiver echoes it back in an
+// ack so the sender can mark the message delivered.
+function aadFor(kind, mime, id) {
+  return enc.encode(`${kind || ''}|${mime || ''}|${id || ''}`);
+}
+
 export async function encryptWith(key, kind, data, mime, id) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, data);
-  // `id` is a random per-message receipt id (not content): the receiver
-  // echoes it back in an ack so the sender can mark the message delivered.
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: aadFor(kind, mime, id) }, key, data);
   return JSON.stringify({ kind, mime, id, iv: b64(iv), ct: b64(ct) });
 }
 
 export async function decryptWith(key, envelope) {
   const m = JSON.parse(envelope);
-  const data = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(m.iv) }, key, unb64(m.ct));
+  const data = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: unb64(m.iv), additionalData: aadFor(m.kind, m.mime, m.id) },
+    key, unb64(m.ct));
   return { ...m, data };
 }

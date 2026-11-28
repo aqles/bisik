@@ -34,8 +34,38 @@ const HEADERS = {
   'Cache-Control': 'no-cache',
 };
 
+// Which IP is this request really from? Behind Render (or any proxy) the
+// X-Forwarded-For header is a comma list: the client writes the first
+// entries, and each proxy appends its own address at the end. So the FIRST
+// entry is client-spoofable and must never be trusted — the LAST entry is
+// the one the trusted proxy added, and that is the only one we use for
+// rate limits and connection caps. Direct connections (no header) fall
+// back to the socket address.
+function clientIp(req) {
+  const parts = (req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : req.socket.remoteAddress;
+}
+
+// HTTP GET rate limit: 120 requests/minute per IP, same IP as the WS limits.
+// Static files are tiny; anything above that is a scraper or a flood.
+const MAX_HTTP_PER_MIN = 120;
+const httpHits = new Map(); // ip -> { winStart, count }
+function httpRateLimited(ip) {
+  const now = Date.now();
+  const hit = httpHits.get(ip) || { winStart: now, count: 0 };
+  if (now - hit.winStart > 60000) { hit.winStart = now; hit.count = 0; }
+  hit.count++;
+  httpHits.set(ip, hit);
+  return hit.count > MAX_HTTP_PER_MIN;
+}
+
 const httpServer = http.createServer(async (req, res) => {
   try {
+    if (httpRateLimited(clientIp(req))) {
+      res.writeHead(429, { ...HEADERS, 'Content-Type': 'text/plain', 'Retry-After': '60' });
+      res.end('429 too many requests');
+      return;
+    }
     let path = decodeURIComponent(new URL(req.url, 'http://x').pathname);
     if (path === '/') path = '/index.html';
     const file = normalize(join(PUBLIC, path));
@@ -80,7 +110,7 @@ wss.on('connection', (ws, req) => {
     try { host = new URL(origin).hostname; } catch { /* origin rusak */ }
     if (!ALLOWED_HOSTS.has(host) && host !== 'localhost' && host !== '127.0.0.1') { ws.close(1008); return; }
   }
-  const ip = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress;
+  const ip = clientIp(req);
   if (wss.clients.size > MAX_CONN || (perIp.get(ip) || 0) >= MAX_PER_IP) { ws.close(1013); return; }
   perIp.set(ip, (perIp.get(ip) || 0) + 1);
   ws.on('close', () => perIp.set(ip, Math.max(0, (perIp.get(ip) || 1) - 1)));
@@ -89,8 +119,20 @@ wss.on('connection', (ws, req) => {
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
   let winStart = Date.now(), winCount = 0;
+  // Byte rate limit, alongside the frame cap: 2 MB per socket per second.
+  // Frames are capped at 10 MB by maxPayload, so without this one socket
+  // could still push ~300 MB/s of 10 MB frames at 30 frames/sec.
+  const MAX_BYTES_PER_SEC = 2 * 1024 * 1024;
+  let byteWinStart = Date.now(), byteWinCount = 0;
 
   ws.on('message', (raw) => {
+    // Byte limit first, before parsing: a flood of huge non-JSON frames
+    // must not slip past by failing JSON.parse before the cap is checked.
+    const now = Date.now();
+    if (now - byteWinStart > 1000) { byteWinStart = now; byteWinCount = 0; }
+    byteWinCount += Buffer.isBuffer(raw) ? raw.length : Buffer.byteLength(raw);
+    if (byteWinCount > MAX_BYTES_PER_SEC) return; // flooding: drop silently
+
     let m;
     try { m = JSON.parse(raw.toString()); } catch { return; }
 
@@ -98,7 +140,6 @@ wss.on('connection', (ws, req) => {
     // only counted messages, so a socket could spam joins (flapping the
     // peer's "friend joined/left" status) or relay huge key frames without
     // ever hitting the cap. Normal use is a few frames a second at most.
-    const now = Date.now();
     if (now - winStart > 1000) { winStart = now; winCount = 0; }
     if (++winCount > MAX_FRAMES_PER_SEC) return; // flooding: drop silently
 
