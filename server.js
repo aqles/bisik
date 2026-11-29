@@ -61,6 +61,15 @@ function httpRateLimited(ip) {
 
 const httpServer = http.createServer(async (req, res) => {
   try {
+    // Liveness probe for the pre-warm fetch on page load (v0.8.2): answered
+    // before the rate limit, so a health check can never 429, and it never
+    // touches the filesystem or the relay — it just wakes a sleeping
+    // free-tier instance while the visitor is still copying the code.
+    if (new URL(req.url, 'http://x').pathname === '/health') {
+      res.writeHead(200, { ...HEADERS, 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
+      res.end('ok');
+      return;
+    }
     if (httpRateLimited(clientIp(req))) {
       res.writeHead(429, { ...HEADERS, 'Content-Type': 'text/plain', 'Retry-After': '60' });
       res.end('429 too many requests');

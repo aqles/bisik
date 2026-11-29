@@ -147,6 +147,21 @@ function setStatus(text, online) {
   s.classList.toggle('online', !!online);
 }
 
+// The join screen's message line (#join-error) carries three kinds of text
+// and they must not look alike: real errors are red, in-progress info is
+// neutral, and the "server waking up" note is amber (v0.8.2). The text is
+// stored as a translation KEY, not a rendered string, so flipping EN/ID
+// mid-join re-renders it in the new language instead of stranding the old one.
+let joinStatusKey = null, joinStatusKind = 'info';
+function setJoinStatus(key, kind = 'info') {
+  const el = $('#join-error');
+  joinStatusKey = key; joinStatusKind = kind;
+  el.textContent = key ? t(key) : '';
+  el.classList.toggle('error', kind === 'error');
+  el.classList.toggle('info', kind === 'info');
+  el.classList.toggle('wake', kind === 'wake');
+}
+
 function peerStatus() {
   if (peerOnline && ownTabPeer) setStatus(t('statusOwnTab'), true);
   else if (peerOnline && !sessionKey) setStatus(t('statusSecuring'), true);
@@ -186,7 +201,11 @@ document.addEventListener('visibilitychange', () => {
 // If the visitor flips the language mid-session, refresh the live status
 // line (already-printed notes and receipts keep the language they were
 // written in — same as a person switching mid-conversation).
-window.addEventListener('bisik:lang', () => { if (codeKey) peerStatus(); });
+window.addEventListener('bisik:lang', () => {
+  if (codeKey) peerStatus();
+  if (joinStatusKey) setJoinStatus(joinStatusKey, joinStatusKind);
+  if (joining) $('#enter-label').textContent = t('cancel'); // apply() just reset it to "Join"
+});
 
 function connect() {
   clearTimeout(reconnectTimer);
@@ -198,9 +217,8 @@ function connect() {
   clearTimeout(slowTimer);
   slowTimer = setTimeout(() => {
     if (ws.readyState !== 1) {
-      const msg = t('noteWaking');
-      if ($('#chat-screen').hidden) $('#join-error').textContent = msg;
-      else systemNote(msg);
+      if ($('#chat-screen').hidden) setJoinStatus('noteWaking', 'wake');
+      else systemNote(t('noteWaking'));
     }
   }, 10000);
   ws.onopen = () => { clearTimeout(slowTimer); ws.send(JSON.stringify({ type: 'join', room: roomHash, seat })); };
@@ -229,6 +247,7 @@ async function onMessage(ev) {
     await handleKey(m.data);
   } else if (m.type === 'joined') {
     reconnectAttempts = 0;
+    endJoin(); // the 45-second join budget is over — we're in
     sessionKey = null; ackKey = null; myPair = null; sessionFp = null; offeredKey = false; // every connection negotiates fresh keys
     $('#reconnect').hidden = true;
     if (bc) bc.postMessage({ room: roomHash, from: seat }); // ask: is the other seat my own tab?
@@ -244,10 +263,11 @@ async function onMessage(ev) {
     if (peerOnline) offerKey();
   } else if (m.type === 'full') {
     leaving = true; // don't reconnect — the server refused us on purpose
-    $('#join-error').textContent = t('errFull');
+    setJoinStatus('errFull', 'error');
     $('#join-screen').hidden = false;
     $('#chat-screen').hidden = true;
     ws.close();
+    endJoin();
   } else if (m.type === 'peer') {
     peerOnline = m.online;
     if (!m.online) { ownTabPeer = false; sessionKey = null; ackKey = null; myPair = null; sessionFp = null; offeredKey = false; updateFingerprint(); } // whoever held the other seat is gone — and so is that session's key
@@ -297,7 +317,7 @@ $('#gen').addEventListener('click', () => {
   const pick = () => WORDS[crypto.getRandomValues(new Uint8Array(1))[0] % WORDS.length];
   const num = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0');
   $('#code').value = `${pick()}-${pick()}-${pick()}-${pick()}-${pick()}-${pick()}-${num}`;
-  $('#join-error').textContent = '';
+  setJoinStatus(null);
 });
 
 // A random code of 6 words (from 200+ words) + 6 digits is easy to share
@@ -305,8 +325,8 @@ $('#gen').addEventListener('click', () => {
 // custom code is still fine (see README).
 $('#copy').addEventListener('click', async () => {
   const value = $('#code').value.trim();
-  if (!value) { $('#join-error').textContent = t('errEnterCode'); return; }
-  $('#join-error').textContent = '';
+  if (!value) { setJoinStatus('errEnterCode', 'error'); return; }
+  setJoinStatus(null);
   try { await navigator.clipboard.writeText(value); }
   catch { $('#code').select(); document.execCommand('copy'); } // fallback for older browsers
   const btn = $('#copy');
@@ -318,19 +338,60 @@ $('#copy').addEventListener('click', async () => {
 // block below 12 characters, warn at 12–15 (a generated code is 40+
 // characters and never triggers this).
 $('#code').addEventListener('input', () => {
+  if (joining) return; // don't wipe the in-progress status while joining
   const n = $('#code').value.trim().length;
-  $('#join-error').textContent =
-    (n >= 12 && n < 16) ? t('warnShortCode') : '';
+  if (n >= 12 && n < 16) setJoinStatus('warnShortCode', 'error');
+  else setJoinStatus(null);
 });
 
+// Join is a state machine, not a fire-and-forget click (v0.8.2): while a
+// join is in progress the button becomes Cancel — its only job then is to
+// stop the attempt — a spinner + staged status show where it is, and a
+// 45-second budget covers key derivation + server wake-up + the join reply.
+// Past that, the attempt is abandoned and Join comes back as "try again":
+// the app never just sits there looking broken. A token invalidates any
+// attempt a cancel/timeout already abandoned, so a late PBKDF2 result can't
+// connect a session the user already walked away from.
+let joining = false, joinToken = 0, joinTimer = null;
+function setJoiningUI(on) {
+  joining = on;
+  $('#enter-spinner').hidden = !on;
+  $('#enter-label').textContent = t(on ? 'cancel' : 'join');
+}
+function endJoin() {
+  clearTimeout(joinTimer); joinTimer = null;
+  clearTimeout(slowTimer);
+  clearTimeout(reconnectTimer); reconnectTimer = null;
+  if (joining) setJoiningUI(false);
+}
+function cancelJoin() {
+  joinToken++; // abandon whatever is in flight
+  leaving = true; // so closing the socket doesn't trigger auto-reconnect
+  if (ws) ws.close();
+  setJoinStatus(null);
+  endJoin();
+}
 $('#enter').addEventListener('click', async () => {
+  if (joining) { cancelJoin(); return; } // the button is Cancel while joining
   // The code is used exactly as typed (capitals are different characters) —
   // forcing lowercase would silently weaken custom codes.
   const code = $('#code').value.trim();
-  if (code.length < 12) { $('#join-error').textContent = t('errShortCode'); return; }
-  $('#join-error').textContent = t('notePreparing');
+  if (code.length < 12) { setJoinStatus('errShortCode', 'error'); return; }
+  const token = ++joinToken;
+  setJoiningUI(true);
+  setJoinStatus('notePreparing', 'info');
+  joinTimer = setTimeout(() => {
+    if (token !== joinToken) return;
+    joinToken++; // abandon the attempt
+    leaving = true;
+    if (ws) ws.close();
+    setJoinStatus('errJoinTimeout', 'error');
+    endJoin();
+  }, 45000);
   ({ key: codeKey, room: roomHash } = await deriveSession(code));
+  if (token !== joinToken) return; // cancelled / timed out while deriving
   leaving = false;
+  setJoinStatus('noteConnecting', 'info');
   connect();
 });
 
@@ -399,5 +460,12 @@ $('#leave').addEventListener('click', () => { leaving = true; location.reload();
 window.addEventListener('beforeunload', (e) => {
   if (codeKey && !leaving) e.preventDefault();
 });
+
+// Pre-warm (v0.8.2): the free-tier relay sleeps when idle, so wake it with
+// a cheap GET /health while the visitor is still reading and copying the
+// code — the wait then happens before they press Join, not after.
+// Fire-and-forget: if the server is asleep this just takes a while, and
+// nothing depends on it.
+if (typeof fetch !== 'undefined') fetch('/health', { cache: 'no-store' }).catch(() => {});
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js');

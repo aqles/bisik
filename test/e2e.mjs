@@ -67,6 +67,11 @@ try {
   await wait(600);
   const CODE = 'Amber-Anchor-Lantern-4821'; // mixed case: codes are used exactly as typed
 
+  // (14) health: the pre-warm endpoint (v0.8.2) answers without touching the
+  // relay, the filesystem, or the rate-limit budget.
+  const health = await fetch(`http://localhost:${PORT}/health`);
+  check('health: GET /health answers 200 ok', health.status === 200 && (await health.text()) === 'ok');
+
   // (3) sending alone -> the server must discard the message
   const solo = await client(); await join(solo, 'solo-room-123');
   const { key: keySolo } = await deriveSession('solo-room-123');
@@ -256,6 +261,8 @@ try {
   // must not re-derive it — otherwise the two sides land on different keys
   // and in-flight messages stop opening. The receiver side below mirrors
   // app.js handleKey(): once sessionKey is set, later key frames are dropped.
+  // (14) health: GET /health answers 200 ok — the pre-warm endpoint for
+  // the join screen (checked at the top of the test).
   const k1 = await client(), k2 = await client();
   await join(k1, 'first-wins-room'); await join(k2, 'first-wins-room');
   const { key: kCodeKey, room: kRoom } = await deriveSession('first-wins-room');

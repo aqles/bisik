@@ -17,7 +17,7 @@ h1 { font-size: 40px; margin: 12px 0 4px; letter-spacing: -1px; }
 .tagline { color: #475569; line-height: 1.5; }
 #join-screen label { display: block; text-align: left; font-weight: 600; margin: 28px 0 6px; }
 #code {
-  width: 100%; font-size: 18px; padding: 14px;
+  width: 100%; font-size: 15px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; padding: 14px;
   border: 2px solid #cbd5e1; border-radius: 12px; background: #fff;
 }
 .code-row { display: flex; gap: 10px; }
@@ -30,7 +30,23 @@ button {
 }
 button.primary { background: #f59e0b; color: #0f172a; font-weight: 700; }
 button.ghost { background: #fff; border-color: #cbd5e1; color: #0f172a; }
-.error { color: #b91c1c; min-height: 1.2em; }
+/* The join message line (#join-error) carries three kinds of text and they
+   must not look alike: real errors are red, in-progress info is neutral
+   slate, and the "server waking up" note is amber. Its min-height reserves
+   two lines so a longer message doesn't shove the footer down (v0.8.2). */
+#join-error { min-height: 44px; }
+.error { color: #b91c1c; }
+.info { color: #475569; }
+.wake { color: #b45309; }
+/* Spinner inside the Join button while a join is in progress (v0.8.2). */
+.spinner {
+  display: inline-block; width: 14px; height: 14px; margin-right: 8px;
+  vertical-align: -2px; border: 2px solid rgba(15, 23, 42, .25);
+  border-top-color: #0f172a; border-radius: 50%;
+  animation: spin .7s linear infinite;
+}
+.spinner[hidden] { display: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .note { color: #64748b; font-size: 14px; line-height: 1.55; text-align: left; margin-top: 22px; }
 
 #chat-screen { display: flex; flex-direction: column; height: 100dvh; padding: 0; }

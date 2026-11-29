@@ -6,7 +6,7 @@ A two-person chat that deliberately keeps nothing.
 
 Bisik is a web app (installable as a PWA) for talking 1-on-1 under encryption. No accounts, no contact lists, no database. Two people enter the same code and talk. End the session and the messages end with it — no history left anywhere.
 
-**Try it live: https://bisik.ednasalam.com** (version 0.8.1)
+**Try it live: https://bisik.ednasalam.com** (version 0.8.2)
 
 ![The Bisik join screen — one code field, one button, nothing else](docs/screenshot.png)
 
@@ -40,6 +40,7 @@ There's a 6-character room fingerprint at the top of the chat screen. Compare it
 - **Stronger codes** — the built-in random code is now 6 words (from 200+ words) + 6 digits, and custom codes must be at least 12 characters (a warning shows at 12–15). PBKDF2 now runs 1,000,000 iterations.
 - **Text + images** up to 5 MB, all encrypted in the browser before being sent. Images are re-encoded in the browser first, stripping EXIF metadata (GPS, device info).
 - **Automatic reconnect** when the connection drops mid-chat (can be switched off), plus a manual "Reconnect" button that rejoins the same room without reloading the page — the on-screen history survives.
+- **Join that can't hang silently** — joining shows staged progress (key, then connection), a spinner, and a Cancel button; if there's still no connection after 45 seconds it says so and offers a retry instead of sitting there. The page also pre-warms the free-tier server with a `GET /health` while you're still copying the code, and loading messages are neutral/amber rather than error-red.
 - **Privacy, Terms, and Security pages** inside the app, written plainly: what is stored (nothing), what the hosting provider can still see (your IP address), and where the protection ends.
 - **Two languages** — English and Bahasa Indonesia, covering the whole app including the Privacy, Terms, and Security pages. The language follows your device; a manual switch lasts only for the session, because the language preference is not stored either.
 - **Server-side limits**: max 2 people per room, caps on total connections and on every frame type (30/second per connection — messages, joins, key exchanges, and receipts alike) plus a 2 MB/second byte cap per connection, an HTTP rate limit of 120 requests/minute per IP, standard security headers, and WebSocket connections from other websites are refused. The per-IP limits trust only the last X-Forwarded-For entry (the one the proxy added), never the client-supplied first entry.

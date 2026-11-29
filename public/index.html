@@ -33,12 +33,12 @@
   <label for="code" data-i18n="codeLabel">Shared code</label>
   <div class="code-row">
     <input id="code" type="text" autocomplete="off" autocapitalize="none" spellcheck="false"
-           placeholder="e.g. amber-anchor-lantern-4821">
+           placeholder="e.g. amber-anchor-lantern-4821" data-i18n-ph="codePh">
     <button id="copy" type="button" class="ghost" data-i18n="copy">Copy</button>
   </div>
   <div class="row">
     <button id="gen" type="button" class="ghost" data-i18n="gen">Make a random code</button>
-    <button id="enter" type="button" class="primary" data-i18n="join">Join</button>
+    <button id="enter" type="button" class="primary"><span id="enter-spinner" class="spinner" hidden></span><span id="enter-label" data-i18n="join">Join</span></button>
   </div>
   <label class="check">
     <input id="auto-reconnect" type="checkbox" checked>
